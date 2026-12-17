@@ -1602,3 +1602,291 @@ util_restart_as_dba (const char *program_name, const char *db_name, const char *
   return error;
 }
 #endif /* !SERVER_MODE */
+
+/*
+ * JSON writer of the admin utilities (--json)
+ *
+ * The writer streams one JSON object to a FILE: it keeps no document, so a large result (e.g. many
+ * transactions) costs no memory. The whole object is one line, closed by util_json_finish (), so that a
+ * reader can also take a series of objects one line at a time.
+ *
+ * Every scalar is written as a JSON string. Misuse (a key in an array, no key in an object, too deep a
+ * nesting, an unbalanced end) is caught by an assert and makes util_json_finish () fail.
+ */
+
+static void util_json_write_string (FILE * fp, const char *str);
+static bool util_json_begin_member (UTIL_JSON_WRITER * writer, const char *key);
+
+/*
+ * util_json_write_string () - write a JSON string literal, escaped
+ *   fp(in): output
+ *   str(in): the string; NULL is written as ""
+ *
+ * Note: the bytes of a multibyte character are written as they are; the result is valid JSON
+ *       when the string is valid UTF-8.
+ */
+static void
+util_json_write_string (FILE * fp, const char *str)
+{
+  const unsigned char *p;
+
+  fputc ('"', fp);
+  for (p = (const unsigned char *) (str != NULL ? str : ""); *p != '\0'; p++)
+    {
+      switch (*p)
+	{
+	case '"':
+	  fputs ("\\\"", fp);
+	  break;
+	case '\\':
+	  fputs ("\\\\", fp);
+	  break;
+	case '\b':
+	  fputs ("\\b", fp);
+	  break;
+	case '\f':
+	  fputs ("\\f", fp);
+	  break;
+	case '\n':
+	  fputs ("\\n", fp);
+	  break;
+	case '\r':
+	  fputs ("\\r", fp);
+	  break;
+	case '\t':
+	  fputs ("\\t", fp);
+	  break;
+	default:
+	  if (*p < 0x20)
+	    {
+	      fprintf (fp, "\\u%04x", (unsigned int) *p);
+	    }
+	  else
+	    {
+	      fputc (*p, fp);
+	    }
+	  break;
+	}
+    }
+  fputc ('"', fp);
+}
+
+/*
+ * util_json_begin_member () - write the separator and the key of the next member of the current container
+ *   return: false when the member cannot be written here (the writer is then in error)
+ *   writer(in/out):
+ *   key(in): the key; it must be given in an object and must be NULL in an array
+ */
+static bool
+util_json_begin_member (UTIL_JSON_WRITER * writer, const char *key)
+{
+  int depth = writer->depth;
+
+  if (writer->has_error || depth <= 0)
+    {
+      assert (depth > 0);
+      writer->has_error = true;
+      return false;
+    }
+
+  if (writer->is_array[depth - 1] != (key == NULL))
+    {
+      assert (writer->is_array[depth - 1] == (key == NULL));
+      writer->has_error = true;
+      return false;
+    }
+
+  if (writer->has_member[depth - 1])
+    {
+      fputc (',', writer->fp);
+    }
+  writer->has_member[depth - 1] = true;
+
+  if (key != NULL)
+    {
+      util_json_write_string (writer->fp, key);
+      fputc (':', writer->fp);
+    }
+
+  return true;
+}
+
+/*
+ * util_json_init () - start the root object of a utility's JSON result
+ *   writer(out):
+ *   fp(in): output; stdout when NULL
+ *   utility_name(in): the name written as "utility"
+ */
+void
+util_json_init (UTIL_JSON_WRITER * writer, FILE * fp, const char *utility_name)
+{
+  memset (writer, 0, sizeof (*writer));
+  writer->fp = (fp != NULL) ? fp : stdout;
+
+  fputc ('{', writer->fp);
+  writer->depth = 1;
+  writer->is_array[0] = false;
+  writer->has_member[0] = false;
+
+  util_json_add_string (writer, "format_version", UTIL_JSON_FORMAT_VERSION);
+  util_json_add_string (writer, "utility", utility_name);
+}
+
+/*
+ * util_json_finish () - close the root object, end the line and flush
+ *   return: NO_ERROR, or ER_FAILED when the writer was misused or the output failed
+ *   writer(in/out):
+ */
+int
+util_json_finish (UTIL_JSON_WRITER * writer)
+{
+  if (!writer->has_error && writer->depth == 1)
+    {
+      fputs ("}\n", writer->fp);
+      writer->depth = 0;
+    }
+  else
+    {
+      assert (writer->depth == 1);
+      writer->has_error = true;
+    }
+
+  if (fflush (writer->fp) != 0 || ferror (writer->fp))
+    {
+      writer->has_error = true;
+    }
+
+  return writer->has_error ? ER_FAILED : NO_ERROR;
+}
+
+/*
+ * util_json_begin_object () - start an object: a member of the current object (key given) or an element
+ *                             of the current array (key NULL)
+ */
+void
+util_json_begin_object (UTIL_JSON_WRITER * writer, const char *key)
+{
+  if (writer->depth >= UTIL_JSON_MAX_DEPTH)
+    {
+      assert (writer->depth < UTIL_JSON_MAX_DEPTH);
+      writer->has_error = true;
+      return;
+    }
+
+  if (!util_json_begin_member (writer, key))
+    {
+      return;
+    }
+
+  fputc ('{', writer->fp);
+  writer->is_array[writer->depth] = false;
+  writer->has_member[writer->depth] = false;
+  writer->depth++;
+}
+
+/*
+ * util_json_end_object () - close the current object
+ */
+void
+util_json_end_object (UTIL_JSON_WRITER * writer)
+{
+  if (writer->has_error || writer->depth <= 1 || writer->is_array[writer->depth - 1])
+    {
+      assert (!writer->has_error && writer->depth > 1 && !writer->is_array[writer->depth - 1]);
+      writer->has_error = true;
+      return;
+    }
+
+  fputc ('}', writer->fp);
+  writer->depth--;
+}
+
+/*
+ * util_json_begin_array () - start an array: a member of the current object (key given) or an element
+ *                            of the current array (key NULL)
+ */
+void
+util_json_begin_array (UTIL_JSON_WRITER * writer, const char *key)
+{
+  if (writer->depth >= UTIL_JSON_MAX_DEPTH)
+    {
+      assert (writer->depth < UTIL_JSON_MAX_DEPTH);
+      writer->has_error = true;
+      return;
+    }
+
+  if (!util_json_begin_member (writer, key))
+    {
+      return;
+    }
+
+  fputc ('[', writer->fp);
+  writer->is_array[writer->depth] = true;
+  writer->has_member[writer->depth] = false;
+  writer->depth++;
+}
+
+/*
+ * util_json_end_array () - close the current array
+ */
+void
+util_json_end_array (UTIL_JSON_WRITER * writer)
+{
+  if (writer->has_error || writer->depth <= 1 || !writer->is_array[writer->depth - 1])
+    {
+      assert (!writer->has_error && writer->depth > 1 && writer->is_array[writer->depth - 1]);
+      writer->has_error = true;
+      return;
+    }
+
+  fputc (']', writer->fp);
+  writer->depth--;
+}
+
+/*
+ * util_json_add_string () - add a string member (key given) or element (key NULL); NULL value is ""
+ */
+void
+util_json_add_string (UTIL_JSON_WRITER * writer, const char *key, const char *value)
+{
+  if (util_json_begin_member (writer, key))
+    {
+      util_json_write_string (writer->fp, value);
+    }
+}
+
+/*
+ * util_json_add_int64 () - add an integer, written as a string
+ */
+void
+util_json_add_int64 (UTIL_JSON_WRITER * writer, const char *key, INT64 value)
+{
+  char buf[32];
+
+  snprintf (buf, sizeof (buf), "%lld", (long long) value);
+  util_json_add_string (writer, key, buf);
+}
+
+/*
+ * util_json_add_uint64 () - add an unsigned integer, written as a string
+ */
+void
+util_json_add_uint64 (UTIL_JSON_WRITER * writer, const char *key, UINT64 value)
+{
+  char buf[32];
+
+  snprintf (buf, sizeof (buf), "%llu", (unsigned long long) value);
+  util_json_add_string (writer, key, buf);
+}
+
+/*
+ * util_json_add_double () - add a real number with the given digits after the decimal point, written as a string
+ */
+void
+util_json_add_double (UTIL_JSON_WRITER * writer, const char *key, double value, int precision)
+{
+  char buf[64];
+
+  snprintf (buf, sizeof (buf), "%.*f", precision, value);
+  util_json_add_string (writer, key, buf);
+}

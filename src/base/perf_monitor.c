@@ -1000,6 +1000,124 @@ exit:
   return err;
 }
 
+/*
+ * perfmon_server_visit_stats - Give each statistic of perfmon_server_dump_stats () to a visitor
+ *   stats(in): statistic values
+ *   substr(in): only the statistics whose name has it; all when NULL
+ *   visitor(in): called with the name and the value as text
+ *   arg(in): passed to the visitor
+ *
+ * Note: the names and the values are those perfmon_server_dump_stats () prints, without the padding: a timer
+ *       statistic gives Num_, Total_time_, Max_time_ and Avg_time_ of its name, and a ratio has two decimals.
+ */
+static void
+perfmon_server_visit_stats (const UINT64 * stats, const char *substr, PERFMON_STAT_VISITOR visitor, void *arg)
+{
+  /* in the order perfmon_print_timer_to_file () prints them */
+  static const char *timer_prefix[] = { "Num_", "Total_time_", "Max_time_", "Avg_time_" };
+  char name[128];
+  char value[64];
+  int i, j;
+
+  for (i = 0; i < PSTAT_COUNT; i++)
+    {
+      int offset = pstat_Metadata[i].start_offset;
+
+      if (pstat_Metadata[i].valtype == PSTAT_COMPLEX_VALUE)
+	{
+	  break;
+	}
+
+      if (substr != NULL && strstr (pstat_Metadata[i].stat_name, substr) == NULL)
+	{
+	  continue;
+	}
+
+      if (pstat_Metadata[i].valtype == PSTAT_COMPUTED_RATIO_VALUE)
+	{
+	  snprintf (value, sizeof (value), "%.2f", (float) stats[offset] / 100);
+	  visitor (arg, pstat_Metadata[i].stat_name, value);
+	}
+      else if (pstat_Metadata[i].valtype == PSTAT_COUNTER_TIMER_VALUE)
+	{
+	  UINT64 timer_values[] = {
+	    stats[PSTAT_COUNTER_TIMER_COUNT_VALUE (offset)], stats[PSTAT_COUNTER_TIMER_TOTAL_TIME_VALUE (offset)],
+	    stats[PSTAT_COUNTER_TIMER_MAX_TIME_VALUE (offset)], stats[PSTAT_COUNTER_TIMER_AVG_TIME_VALUE (offset)]
+	  };
+
+	  for (j = 0; j < (int) (sizeof (timer_prefix) / sizeof (timer_prefix[0])); j++)
+	    {
+	      snprintf (name, sizeof (name), "%s%s", timer_prefix[j], pstat_Metadata[i].stat_name);
+	      snprintf (value, sizeof (value), "%llu", (unsigned long long) timer_values[j]);
+	      visitor (arg, name, value);
+	    }
+	}
+      else
+	{
+	  UINT64 v = stats[offset];
+
+	  if (prm_get_bool_value (PRM_ID_STATDUMP_FORCE_ADD_INT_MAX))
+	    {
+	      v += INT_MAX;
+	    }
+	  snprintf (value, sizeof (value), "%llu", (unsigned long long) v);
+	  visitor (arg, pstat_Metadata[i].stat_name, value);
+	}
+    }
+}
+
+/*
+ *   perfmon_visit_global_stats - Give the global statistics to a visitor, as perfmon_print_global_stats () prints them
+ *   return: error or no error
+ *   cumulative(in): the values since the server started; otherwise since the last call
+ *   substr(in): only the statistics whose name has it; all when NULL
+ *   visitor(in): called with the name and the value, as text, of each statistic
+ *   arg(in): passed to the visitor
+ */
+int
+perfmon_visit_global_stats (bool cumulative, const char *substr, PERFMON_STAT_VISITOR visitor, void *arg)
+{
+  UINT64 *diff_result = NULL;
+  int err = NO_ERROR;
+
+  diff_result = perfmon_allocate_values ();
+
+  if (diff_result == NULL)
+    {
+      ASSERT_ERROR ();
+      err = ER_OUT_OF_VIRTUAL_MEMORY;
+      goto exit;
+    }
+  err = perfmon_get_global_stats ();
+  if (err != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      goto exit;
+    }
+
+  if (cumulative)
+    {
+      perfmon_server_visit_stats (perfmon_Stat_info.current_global_stats, substr, visitor, arg);
+    }
+  else
+    {
+      if (perfmon_calc_diff_stats (diff_result, perfmon_Stat_info.current_global_stats,
+				   perfmon_Stat_info.old_global_stats, true) != NO_ERROR)
+	{
+	  assert (false);
+	  goto exit;
+	}
+      perfmon_server_visit_stats (diff_result, substr, visitor, arg);
+    }
+
+exit:
+  if (diff_result != NULL)
+    {
+      free_and_init (diff_result);
+    }
+  return err;
+}
+
 #endif /* CS_MODE || SA_MODE */
 
 #if defined(SERVER_MODE) || defined(SA_MODE)

@@ -178,6 +178,16 @@ static void crash_handler (int sig_no);
 static void backupdb_sig_interrupt_handler (int sig_no);
 STATIC_INLINE char *spacedb_get_size_str (char *buf, UINT64 num_pages, T_SPACEDB_SIZE_UNIT size_unit);
 static void print_timestamp (FILE * outfp);
+static void get_timestamp_string (char *buf, size_t size);
+static int spacedb_print_json (FILE * outfp, const char *database_name, const SPACEDB_ALL * all,
+			       const SPACEDB_ONEVOL * vols, const SPACEDB_FILES * files,
+			       const char *const *file_type_strings, const char *lob_path);
+static int tranlist_print_json (const char *database_name, const TRANS_INFO * info, bool include_query_info);
+static int paramdump_print_json (FILE * outfp, const char *database_name, bool both_flag, unsigned int out_flags);
+static int paramdump_add_dump_json (UTIL_JSON_WRITER * writer, FILE * dump_fp);
+static void statdump_add_stat_json (void *arg, const char *name, const char *value);
+static int statdump_print_json (FILE * outfp, const char *database_name, bool cumulative, const char *substr);
+static int changemode_print_json (const char *database_name, const char *mode_name);
 static int print_tran_entry (const ONE_TRAN_INFO * tran_info, TRANDUMP_LEVEL dump_level, bool full_sqltext);
 static int tranlist_cmp_f (const void *p1, const void *p2);
 static OID *util_get_class_oids_and_index_btid (dynamic_array * darray, const char *index_name, BTID * index_btid);
@@ -990,6 +1000,7 @@ spacedb (UTIL_FUNCTION_ARG * arg)
   bool summarize, purpose;
   FILE *outfp = NULL;
   char io_size_str[64], log_size_str[64];
+  bool json_failed = false;
 
   SPACEDB_ALL all[SPACEDB_ALL_COUNT];
   SPACEDB_ONEVOL *vols = NULL;
@@ -1112,6 +1123,17 @@ spacedb (UTIL_FUNCTION_ARG * arg)
       goto error_exit;
     }
 
+  if (arg->json_output)
+    {
+      /* sizes in pages, whatever --size-unit is */
+      if (spacedb_print_json (outfp, database_name, all, (volsp != NULL ? vols : NULL), filesp, file_type_strings,
+			      (summarize ? NULL : boot_get_lobfile_path ())) != NO_ERROR)
+	{
+	  json_failed = true;
+	}
+      goto end_print;
+    }
+
   /* print title */
   fprintf (outfp, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_SPACEDB, SPACEDB_OUTPUT_TITLE), database_name,
 	   io_size_str, log_size_str);
@@ -1226,6 +1248,7 @@ spacedb (UTIL_FUNCTION_ARG * arg)
 	       boot_get_lobfile_path ());
     }
 
+end_print:
   db_shutdown ();
   if (outfp != stdout)
     {
@@ -1237,7 +1260,7 @@ spacedb (UTIL_FUNCTION_ARG * arg)
       free_and_init (vols);
     }
 
-  return EXIT_SUCCESS;
+  return json_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 
 print_space_usage:
   fprintf (stderr, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_SPACEDB, SPACEDB_MSG_USAGE),
@@ -2013,6 +2036,7 @@ tranlist (UTIL_FUNCTION_ARG * arg)
   bool is_summary, include_query_info, full_sqltext = false, is_global;
   TRANDUMP_LEVEL dump_level = TRANDUMP_FULL_INFO;
   const char *dba_password = NULL;
+  bool json_failed = false;
 
   if (utility_get_option_string_table_size (arg_map) != 1)
     {
@@ -2046,6 +2070,14 @@ tranlist (UTIL_FUNCTION_ARG * arg)
 
   if (check_database_name (database_name) != NO_ERROR)
     {
+      goto error_exit;
+    }
+
+  if (is_global && arg->json_output)
+    {
+      /* --json writes the transaction table only */
+      PRINT_AND_LOG_ERR_MSG ("%s: --%s and --%s cannot be given together.\n", arg->command_name, TRANLIST_GLOBAL_L,
+			     UTIL_JSON_OUTPUT_L);
       goto error_exit;
     }
 
@@ -2158,7 +2190,17 @@ tranlist (UTIL_FUNCTION_ARG * arg)
       qsort ((void *) info->tran, info->num_trans, sizeof (ONE_TRAN_INFO), tranlist_cmp_f);
     }
 
-  (void) dump_trantb (info, dump_level, full_sqltext);
+  if (arg->json_output)
+    {
+      if (tranlist_print_json (database_name, info, include_query_info) != NO_ERROR)
+	{
+	  json_failed = true;
+	}
+    }
+  else
+    {
+      (void) dump_trantb (info, dump_level, full_sqltext);
+    }
 
   if (info)
     {
@@ -2166,7 +2208,7 @@ tranlist (UTIL_FUNCTION_ARG * arg)
     }
 
   (void) db_shutdown ();
-  return EXIT_SUCCESS;
+  return json_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 
 print_tranlist_usage:
   fprintf (stderr, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_TRANLIST, TRANLIST_MSG_USAGE),
@@ -2601,6 +2643,7 @@ paramdump (UTIL_FUNCTION_ARG * arg)
   FILE *outfp = NULL;
   unsigned int added_in_flags, out_flags, dump_flags;
   const char *dba_password = NULL;
+  bool json_failed = false;
 
   if (utility_get_option_string_table_size (arg_map) != 1)
     {
@@ -2659,8 +2702,11 @@ paramdump (UTIL_FUNCTION_ARG * arg)
   added_in_flags = PRM_EMPTY_FLAG;
   out_flags = PRM_HIDDEN;
 
-  /* ignore another options and print old style, when using --for-cm (that is, for_cm_flag is true.)  */
-  if (for_cm_flag == false)
+  /*
+   * ignore another options and print old style, when using --for-cm (that is, for_cm_flag is true.)
+   * --json writes the parameters that --for-cm prints.
+   */
+  if (for_cm_flag == false && !arg->json_output)
     {
       if (ha_only_flag)
 	{
@@ -2686,7 +2732,14 @@ paramdump (UTIL_FUNCTION_ARG * arg)
       goto error_exit;
     }
 
-  if (for_cm_flag)
+  if (arg->json_output)
+    {
+      if (paramdump_print_json (outfp, database_name, both_flag, out_flags) != NO_ERROR)
+	{
+	  json_failed = true;
+	}
+    }
+  else if (for_cm_flag)
     {
 #if defined(SA_MODE)
       fprintf (outfp,
@@ -2737,7 +2790,7 @@ paramdump (UTIL_FUNCTION_ARG * arg)
       fclose (outfp);
     }
 
-  return EXIT_SUCCESS;
+  return json_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 
 print_dumpparam_usage:
   fprintf (stderr, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_PARAMDUMP, PARAMDUMP_MSG_USAGE),
@@ -2755,14 +2808,378 @@ error_exit:
 static void
 print_timestamp (FILE * outfp)
 {
+  char str[80];
+
+  get_timestamp_string (str, sizeof (str));
+  fprintf (outfp, "\n\t%s\n", str);
+}
+
+/*
+ * get_timestamp_string () - the current local time as statdump prints it
+ *   buf(out):
+ *   size(in): size of buf
+ */
+static void
+get_timestamp_string (char *buf, size_t size)
+{
   time_t tloc;
   struct tm tmloc;
-  char str[80];
 
   tloc = time (NULL);
   utility_localtime (&tloc, &tmloc);
-  strftime (str, 80, "%a %B %d %H:%M:%S %Z %Y", &tmloc);
-  fprintf (outfp, "\n\t%s\n", str);
+  strftime (buf, size, "%a %B %d %H:%M:%S %Z %Y", &tmloc);
+}
+
+/*
+ * spacedb_print_json () - write the result of spacedb as JSON (--json)
+ *   return: NO_ERROR, or ER_FAILED when the output failed
+ *   outfp(in): output
+ *   database_name(in):
+ *   all(in): the space of each volume type and purpose, SPACEDB_ALL_COUNT entries in SPACEDB_ALL_TYPE order
+ *   vols(in): the volumes, all[SPACEDB_TOTAL_ALL].nvols entries; NULL with --summarize
+ *   files(in): the space of each file type, SPACEDB_FILE_COUNT entries; NULL without --purpose
+ *   file_type_strings(in): the label of each file type, as the text output prints it
+ *   lob_path(in): the LOB path; NULL with --summarize
+ *
+ * Note: every size is a number of pages, whatever --size-unit is; "pagesize" and "logpagesize" are in bytes.
+ *       "type" and "purpose" are the words of the text output (PERMANENT, TEMPORARY), and a row of totals has "-",
+ *       as the text output does.
+ */
+static int
+spacedb_print_json (FILE * outfp, const char *database_name, const SPACEDB_ALL * all, const SPACEDB_ONEVOL * vols,
+		    const SPACEDB_FILES * files, const char *const *file_type_strings, const char *lob_path)
+{
+  /* in SPACEDB_ALL_TYPE order */
+  static const char *all_type[] = { "PERMANENT", "PERMANENT", "TEMPORARY", "-" };
+  static const char *all_purpose[] = { "PERMANENT", "TEMPORARY", "TEMPORARY", "-" };
+  static_assert (sizeof (all_type) / sizeof (all_type[0]) == SPACEDB_ALL_COUNT,
+		 "all_type must name every SPACEDB_ALL_TYPE");
+  static_assert (sizeof (all_purpose) / sizeof (all_purpose[0]) == SPACEDB_ALL_COUNT,
+		 "all_purpose must name every SPACEDB_ALL_TYPE");
+  UTIL_JSON_WRITER writer;
+  int i;
+
+  util_json_init (&writer, outfp, UTIL_OPTION_SPACEDB);
+  util_json_add_string (&writer, "dbname", database_name);
+  util_json_add_int64 (&writer, "pagesize", IO_PAGESIZE);
+  util_json_add_int64 (&writer, "logpagesize", LOG_PAGESIZE);
+
+  util_json_begin_array (&writer, "all");
+  for (i = 0; i < SPACEDB_ALL_COUNT; i++)
+    {
+      util_json_begin_object (&writer, NULL);
+      util_json_add_string (&writer, "type", all_type[i]);
+      util_json_add_string (&writer, "purpose", all_purpose[i]);
+      util_json_add_int64 (&writer, "volume_count", all[i].nvols);
+      util_json_add_int64 (&writer, "used_pages", all[i].npage_used);
+      util_json_add_int64 (&writer, "free_pages", all[i].npage_free);
+      util_json_add_int64 (&writer, "total_pages", (INT64) all[i].npage_used + all[i].npage_free);
+      util_json_end_object (&writer);
+    }
+  util_json_end_array (&writer);
+
+  if (vols != NULL)
+    {
+      util_json_begin_array (&writer, "volumes");
+      for (i = 0; i < all[SPACEDB_TOTAL_ALL].nvols; i++)
+	{
+	  bool is_permanent = (vols[i].type == DB_PERMANENT_VOLTYPE);
+
+	  util_json_begin_object (&writer, NULL);
+	  util_json_add_int64 (&writer, "volid", vols[i].volid);
+	  util_json_add_string (&writer, "type", is_permanent ? "PERMANENT" : "TEMPORARY");
+	  util_json_add_string (&writer, "purpose",
+				(is_permanent && vols[i].purpose == DB_PERMANENT_DATA_PURPOSE) ? "PERMANENT" : "TEMPORARY");
+	  util_json_add_int64 (&writer, "used_pages", vols[i].npage_used);
+	  util_json_add_int64 (&writer, "free_pages", vols[i].npage_free);
+	  util_json_add_int64 (&writer, "total_pages", (INT64) vols[i].npage_used + vols[i].npage_free);
+	  util_json_add_string (&writer, "volume_name", vols[i].name);
+	  util_json_end_object (&writer);
+	}
+      util_json_end_array (&writer);
+    }
+
+  if (files != NULL)
+    {
+      util_json_begin_array (&writer, "files");
+      for (i = 0; i < SPACEDB_FILE_COUNT; i++)
+	{
+	  util_json_begin_object (&writer, NULL);
+	  util_json_add_string (&writer, "data_type", file_type_strings[i]);
+	  util_json_add_int64 (&writer, "file_count", files[i].nfile);
+	  util_json_add_int64 (&writer, "used_pages", files[i].npage_user);
+	  util_json_add_int64 (&writer, "file_table_pages", files[i].npage_ftab);
+	  util_json_add_int64 (&writer, "reserved_pages", files[i].npage_reserved);
+	  util_json_add_int64 (&writer, "total_pages",
+			       (INT64) files[i].npage_user + files[i].npage_ftab + files[i].npage_reserved);
+	  util_json_end_object (&writer);
+	}
+      util_json_end_array (&writer);
+    }
+
+  if (lob_path != NULL)
+    {
+      util_json_add_string (&writer, "lob_path", lob_path);
+    }
+
+  return util_json_finish (&writer);
+}
+
+/*
+ * tranlist_print_json () - write the transaction table as JSON (--json)
+ *   return: NO_ERROR, or ER_FAILED when the output failed
+ *   database_name(in):
+ *   info(in): the transaction table, sorted as asked
+ *   include_query_info(in): add the query columns (false with --summary)
+ *
+ * Note: the rows are those dump_trantb () prints, and the values are printed as it prints them, except that
+ *       "state" has no parentheses, "sql_id" is "" for no query, and "sql_text" (when the transaction runs a
+ *       query) is the whole statement, as the SQL text part of the text output.
+ */
+static int
+tranlist_print_json (const char *database_name, const TRANS_INFO * info, bool include_query_info)
+{
+  UTIL_JSON_WRITER writer;
+  char state[32];
+  int i;
+
+  util_json_init (&writer, stdout, UTIL_OPTION_TRANLIST);
+  util_json_add_string (&writer, "dbname", database_name);
+
+  util_json_begin_array (&writer, "transactions");
+  for (i = 0; info != NULL && i < info->num_trans; i++)
+    {
+      const ONE_TRAN_INFO *tran = &info->tran[i];
+      const char *state_name;
+      size_t len;
+
+      if (!isvalid_transaction (tran))
+	{
+	  continue;
+	}
+
+      /* "(ACTIVE)" -> "ACTIVE" */
+      state_name = tran_get_tranlist_state_name (tran->state);
+      if (state_name[0] == '(')
+	{
+	  state_name++;
+	}
+      strncpy_bufsize (state, state_name);
+      len = strlen (state);
+      if (len > 0 && state[len - 1] == ')')
+	{
+	  state[len - 1] = '\0';
+	}
+
+      util_json_begin_object (&writer, NULL);
+      util_json_add_int64 (&writer, "tran_index", tran->tran_index);
+      util_json_add_string (&writer, "state", state);
+      util_json_add_string (&writer, "user", tran->db_user);
+      util_json_add_string (&writer, "host", tran->host_name);
+      util_json_add_int64 (&writer, "pid", tran->process_id);
+      util_json_add_string (&writer, "program", tran->program_name);
+      if (include_query_info)
+	{
+	  const TRAN_QUERY_EXEC_INFO *query = &tran->query_exec_info;
+
+	  util_json_add_double (&writer, "query_time", query->query_time, 2);
+	  util_json_add_double (&writer, "tran_time", query->tran_time, 2);
+	  util_json_add_string (&writer, "wait_for_lock_holder",
+				(query->wait_for_tran_index_string != NULL ? query->wait_for_tran_index_string : "-1"));
+	  util_json_add_string (&writer, "sql_id", query->sql_id);
+	  if (!XASL_ID_IS_NULL (&query->xasl_id) && query->query_stmt != NULL)
+	    {
+	      util_json_add_string (&writer, "sql_text", query->query_stmt);
+	    }
+	}
+      util_json_end_object (&writer);
+    }
+  util_json_end_array (&writer);
+
+  return util_json_finish (&writer);
+}
+
+/*
+ * paramdump_add_dump_json () - add the parameters of an old style dump (name=value lines) as one object
+ *   return: NO_ERROR, or ER_FAILED when the dump cannot be read
+ *   writer(in/out): an array is open
+ *   dump_fp(in): a file sysprm_dump_parameters () or sysprm_dump_server_parameters () wrote with old_style
+ *
+ * Note: comment lines ('#') and lines without '=' are left out; the value is the text after the first '='.
+ */
+static int
+paramdump_add_dump_json (UTIL_JSON_WRITER * writer, FILE * dump_fp)
+{
+  char line[LINE_MAX * 2];
+  char *value, *end;
+
+  if (fflush (dump_fp) != 0 || fseek (dump_fp, 0, SEEK_SET) != 0)
+    {
+      return ER_FAILED;
+    }
+
+  util_json_begin_object (writer, NULL);
+  while (fgets (line, sizeof (line), dump_fp) != NULL)
+    {
+      end = line + strlen (line);
+      while (end > line && (end[-1] == '\n' || end[-1] == '\r'))
+	{
+	  *--end = '\0';
+	}
+
+      if (line[0] == '#' || (value = strchr (line, '=')) == NULL)
+	{
+	  continue;
+	}
+
+      *value++ = '\0';
+      util_json_add_string (writer, line, value);
+    }
+  util_json_end_object (writer);
+
+  return ferror (dump_fp) ? ER_FAILED : NO_ERROR;
+}
+
+/*
+ * paramdump_print_json () - write the parameters as JSON (--json)
+ *   return: NO_ERROR, or ER_FAILED when the output failed
+ *   outfp(in): output
+ *   database_name(in):
+ *   both_flag(in): add the client parameters (--both)
+ *   out_flags(in): the parameters to leave out
+ *
+ * Note: the parameters are those of --for-cm: "server" has the parameters of the server (of the standalone
+ *       process in SA mode) and "client", with --both in CS mode, those of this client. Each is an array of one
+ *       object of name: value.
+ */
+static int
+paramdump_print_json (FILE * outfp, const char *database_name, bool both_flag, unsigned int out_flags)
+{
+  UTIL_JSON_WRITER writer;
+  FILE *client_fp = NULL, *server_fp = NULL;
+  int error = NO_ERROR;
+
+  client_fp = tmpfile ();
+  server_fp = tmpfile ();
+  if (client_fp == NULL || server_fp == NULL)
+    {
+      PRINT_AND_LOG_ERR_MSG ("%s: %s\n", UTIL_OPTION_PARAMDUMP, strerror (errno));
+      error = ER_FAILED;
+      goto end;
+    }
+
+#if defined(SA_MODE)
+  (void) both_flag;
+  sysprm_dump_parameters (server_fp, ' ', PRM_FOR_CLIENT | PRM_FOR_SERVER, PRM_OR_CONDITION, out_flags,
+			  PRM_OR_CONDITION, true);
+#else
+  if (both_flag)
+    {
+      sysprm_dump_parameters (client_fp, 'C', PRM_FOR_CLIENT | PRM_FOR_SERVER, PRM_OR_CONDITION, out_flags,
+			      PRM_OR_CONDITION, true);
+    }
+  sysprm_dump_server_parameters (server_fp, PRM_FOR_SERVER | PRM_FOR_SERVER, PRM_OR_CONDITION, out_flags,
+				 PRM_OR_CONDITION, true);
+#endif
+
+  util_json_init (&writer, outfp, UTIL_OPTION_PARAMDUMP);
+  util_json_add_string (&writer, "dbname", database_name);
+#if !defined(SA_MODE)
+  if (both_flag)
+    {
+      util_json_begin_array (&writer, "client");
+      if (paramdump_add_dump_json (&writer, client_fp) != NO_ERROR)
+	{
+	  error = ER_FAILED;
+	}
+      util_json_end_array (&writer);
+    }
+#endif
+  util_json_begin_array (&writer, "server");
+  if (paramdump_add_dump_json (&writer, server_fp) != NO_ERROR)
+    {
+      error = ER_FAILED;
+    }
+  util_json_end_array (&writer);
+
+  if (util_json_finish (&writer) != NO_ERROR)
+    {
+      error = ER_FAILED;
+    }
+
+end:
+  if (client_fp != NULL)
+    {
+      fclose (client_fp);
+    }
+  if (server_fp != NULL)
+    {
+      fclose (server_fp);
+    }
+  return error;
+}
+
+/*
+ * statdump_add_stat_json () - PERFMON_STAT_VISITOR: add a statistic to the object open in the JSON writer
+ */
+static void
+statdump_add_stat_json (void *arg, const char *name, const char *value)
+{
+  util_json_add_string ((UTIL_JSON_WRITER *) arg, name, value);
+}
+
+/*
+ * statdump_print_json () - write the server statistics as JSON (--json), as one line
+ *   return: error code
+ *   outfp(in): output
+ *   database_name(in):
+ *   cumulative(in), substr(in): as histo_print_global_stats ()
+ *
+ * Note: "time" is the time the text output prints, and "stats" is an array of one object of name: value,
+ *       with the names and the values of the text output.
+ */
+static int
+statdump_print_json (FILE * outfp, const char *database_name, bool cumulative, const char *substr)
+{
+  UTIL_JSON_WRITER writer;
+  char time_str[80];
+  int error;
+
+  get_timestamp_string (time_str, sizeof (time_str));
+
+  util_json_init (&writer, outfp, UTIL_OPTION_STATDUMP);
+  util_json_add_string (&writer, "dbname", database_name);
+  util_json_add_string (&writer, "time", time_str);
+  util_json_begin_array (&writer, "stats");
+  util_json_begin_object (&writer, NULL);
+  error = perfmon_visit_global_stats (cumulative, substr, statdump_add_stat_json, &writer);
+  util_json_end_object (&writer);
+  util_json_end_array (&writer);
+
+  if (util_json_finish (&writer) != NO_ERROR && error == NO_ERROR)
+    {
+      error = ER_FAILED;
+    }
+
+  return error;
+}
+
+/*
+ * changemode_print_json () - write the HA state of the server as JSON (--json)
+ *   return: NO_ERROR, or ER_FAILED when the output failed
+ *   database_name(in):
+ *   mode_name(in): the HA state, as the text output prints it (e.g. "active")
+ */
+static int
+changemode_print_json (const char *database_name, const char *mode_name)
+{
+  UTIL_JSON_WRITER writer;
+
+  util_json_init (&writer, stdout, UTIL_OPTION_CHANGEMODE);
+  util_json_add_string (&writer, "dbname", database_name);
+  util_json_add_string (&writer, "server_mode", mode_name);
+
+  return util_json_finish (&writer);
 }
 
 /*
@@ -2857,11 +3274,23 @@ statdump (UTIL_FUNCTION_ARG * arg)
 
   do
     {
-      print_timestamp (outfp);
-      if (histo_print_global_stats (outfp, cumulative, substr) != NO_ERROR)
+      if (arg->json_output)
 	{
-	  histo_stop ();
-	  goto error_exit;
+	  /* one JSON object, on one line, for each interval */
+	  if (statdump_print_json (outfp, database_name, cumulative, substr) != NO_ERROR)
+	    {
+	      histo_stop ();
+	      goto error_exit;
+	    }
+	}
+      else
+	{
+	  print_timestamp (outfp);
+	  if (histo_print_global_stats (outfp, cumulative, substr) != NO_ERROR)
+	    {
+	      histo_stop ();
+	      goto error_exit;
+	    }
 	}
       fflush (outfp);
       sleep (interval);
@@ -3035,6 +3464,14 @@ changemode (UTIL_FUNCTION_ARG * arg)
 	{
 	  fprintf (stderr, msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_CHANGEMODE, CHANGEMODE_MSG_BAD_MODE),
 		   (mode_name ? mode_name : "unknown"));
+	}
+      else if (arg->json_output)
+	{
+	  if (changemode_print_json (database_name, mode_name) != NO_ERROR)
+	    {
+	      (void) db_shutdown ();
+	      goto error_exit;
+	    }
 	}
       else
 	{

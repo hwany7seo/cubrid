@@ -1582,6 +1582,10 @@ extern int perfmon_stop_stats (void);
 extern void perfmon_reset_stats (void);
 extern int perfmon_print_stats (FILE * stream);
 extern int perfmon_print_global_stats (FILE * stream, bool cumulative, const char *substr);
+
+/* called for each statistic that perfmon_print_global_stats () prints, with its name and its value as text */
+typedef void (*PERFMON_STAT_VISITOR) (void *arg, const char *name, const char *value);
+extern int perfmon_visit_global_stats (bool cumulative, const char *substr, PERFMON_STAT_VISITOR visitor, void *arg);
 extern int perfmon_get_stats (void);
 extern int perfmon_get_global_stats (void);
 #endif /* CS_MODE || SA_MODE */

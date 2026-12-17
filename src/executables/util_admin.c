@@ -1098,12 +1098,24 @@ static UTIL_MAP ua_Utility_Map[] = {
   {-1, -1, 0, 0, 0, 0, 0}
 };
 
+/*
+ * The utilities that take the hidden option --json (UTIL_JSON_OUTPUT_L) and write their result with the JSON
+ * writer of util_common.c. main () takes the option out of argv before the option table of the utility is
+ * parsed, so the option tables above do not have it, and hands it to the utility as
+ * UTIL_FUNCTION_ARG::json_output. Add a utility here when it writes its result as JSON.
+ */
+static const int ua_Json_output_utilities[] = { SPACEDB, TRANLIST, PARAMDUMP, STATDUMP, CHANGEMODE };
+
 static const char *util_get_library_name (int utility_index);
 static const char *util_get_cs_library_name (int utility_index);
 static int util_get_function_name (const char **function_name, const char *utility_name);
 static int util_get_utility_index (int *utility_index, const char *utility_name);
 static void print_admin_usage (const char *argv0);
 static void print_admin_version (const char *argv0);
+static bool util_is_json_output_utility (int utility_index);
+static bool util_option_has_separate_value (const GETOPT_LONG * options, const char *arg);
+static bool util_take_json_option (int utility_index, int *argc, char *argv[]);
+static void print_json_utilities (void);
 
 /*
  * util_admin_usage - display an usage of this utility
@@ -1187,6 +1199,7 @@ main (int argc, char *argv[])
   int utility_index;
   const char *library_name;
   bool is_valid_arg = true;
+  bool json_output = false;
 
   if (argc > 1 && strcmp (argv[1], "--version") == 0)
     {
@@ -1194,10 +1207,18 @@ main (int argc, char *argv[])
       return EXIT_SUCCESS;
     }
 
+  if (argc > 1 && strcmp (argv[1], "--" UTIL_JSON_UTILITIES_L) == 0)
+    {
+      print_json_utilities ();
+      return EXIT_SUCCESS;
+    }
+
   if (argc < 2 || util_get_utility_index (&utility_index, argv[1]) != NO_ERROR)
     {
       goto print_usage;
     }
+
+  json_output = util_take_json_option (utility_index, &argc, argv);
 
   if (util_parse_argument (&ua_Utility_Map[utility_index], argc - 1, &argv[1]) != NO_ERROR)
     {
@@ -1232,6 +1253,7 @@ main (int argc, char *argv[])
 	  util_func_arg.argv0 = argv[0];
 	  util_func_arg.argv = argv;
 	  util_func_arg.valid_arg = is_valid_arg;
+	  util_func_arg.json_output = json_output;
 	  loaded_function = (UTILITY_FUNCTION) symbol_handle;
 	  status = (*loaded_function) (&util_func_arg);
 	}
@@ -1376,4 +1398,159 @@ util_get_utility_index (int *utility_index, const char *utility_name)
     }
 
   return *utility_index == -1 ? ER_GENERIC_ERROR : NO_ERROR;
+}
+
+/*
+ * util_is_json_output_utility - does the utility take --json?
+ *
+ * return: true if the utility is in ua_Json_output_utilities
+ */
+static bool
+util_is_json_output_utility (int utility_index)
+{
+  size_t i;
+
+  for (i = 0; i < sizeof (ua_Json_output_utilities) / sizeof (ua_Json_output_utilities[0]); i++)
+    {
+      if (ua_Json_output_utilities[i] == utility_index)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * util_option_has_separate_value - is the argument an option whose value is the next argument?
+ *
+ * return: true for "--name" of an option that requires a value and for "-x" (or "-abx") whose last letter
+ *         is an option that requires a value; false otherwise ("--name=value", "-xvalue", no option)
+ *   options(in): the option table of the utility
+ *   arg(in): an argument
+ */
+static bool
+util_option_has_separate_value (const GETOPT_LONG * options, const char *arg)
+{
+  int i;
+  const char *p;
+
+  if (arg[0] != '-' || arg[1] == '\0')
+    {
+      return false;
+    }
+
+  if (arg[1] == '-')
+    {
+      const char *name = arg + 2;
+
+      if (strchr (name, '=') != NULL)
+	{
+	  return false;
+	}
+
+      for (i = 0; options[i].name != NULL; i++)
+	{
+	  if (strcmp (options[i].name, name) == 0)
+	    {
+	      return options[i].has_arg == 1;
+	    }
+	}
+
+      return false;
+    }
+
+  /* a cluster of short options: a letter that requires a value takes the rest of the argument, if any */
+  for (p = arg + 1; *p != '\0'; p++)
+    {
+      for (i = 0; options[i].name != NULL; i++)
+	{
+	  if (options[i].val < 255 && options[i].val == *p)
+	    {
+	      break;
+	    }
+	}
+
+      if (options[i].name == NULL)
+	{
+	  return false;
+	}
+
+      if (options[i].has_arg == 1)
+	{
+	  return p[1] == '\0';
+	}
+    }
+
+  return false;
+}
+
+/*
+ * util_take_json_option - take --json out of the arguments of a utility that takes it
+ *
+ * return: true if --json was given
+ *   utility_index(in):
+ *   argc(in/out): the number of arguments; decreased by the arguments taken out
+ *   argv(in/out): the arguments, NULL terminated; argv[1] is the utility name
+ *
+ * Note: an argument that is the value of an option (e.g. "-o --json") and the arguments after "--" are left as
+ *       they are. A utility that does not take --json keeps it, and its option parsing rejects it.
+ */
+static bool
+util_take_json_option (int utility_index, int *argc, char *argv[])
+{
+  const GETOPT_LONG *options = ua_Utility_Map[utility_index].getopt_long;
+  bool found = false;
+  int i, j;
+
+  if (!util_is_json_output_utility (utility_index))
+    {
+      return false;
+    }
+
+  for (i = 2; i < *argc; i++)
+    {
+      if (strcmp (argv[i], "--") == 0)
+	{
+	  break;
+	}
+
+      if (strcmp (argv[i], "--" UTIL_JSON_OUTPUT_L) == 0)
+	{
+	  for (j = i; j < *argc; j++)
+	    {
+	      argv[j] = argv[j + 1];
+	    }
+	  (*argc)--;
+	  i--;
+	  found = true;
+	  continue;
+	}
+
+      if (util_option_has_separate_value (options, argv[i]))
+	{
+	  i++;
+	}
+    }
+
+  return found;
+}
+
+/*
+ * print_json_utilities - print the utilities that take --json (cub_admin --json-utilities)
+ *
+ * Note: a tool calls this to learn whether this cub_admin can write JSON. An older cub_admin does not know
+ *       the argument and fails with its usage.
+ */
+static void
+print_json_utilities (void)
+{
+  size_t i;
+
+  fprintf (stdout, "{\"format_version\":\"%s\",\"utility\":\"cub_admin\",\"utilities\":[", UTIL_JSON_FORMAT_VERSION);
+  for (i = 0; i < sizeof (ua_Json_output_utilities) / sizeof (ua_Json_output_utilities[0]); i++)
+    {
+      fprintf (stdout, "%s\"%s\"", (i > 0 ? "," : ""), ua_Utility_Map[ua_Json_output_utilities[i]].utility_name);
+    }
+  fprintf (stdout, "]}\n");
 }

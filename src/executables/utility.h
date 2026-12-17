@@ -1100,6 +1100,15 @@ typedef struct _ha_config
 
 #define HIDDEN_CS_MODE_S                        15000
 
+/*
+ * hidden options of cub_admin for tools such as CUBRID Manager. util_admin.c takes them before the option
+ * table of the utility is parsed, so they are not in any option table.
+ *   --json            : write the result as JSON; only for the utilities of ua_Json_output_utilities
+ *   --json-utilities  : (cub_admin --json-utilities) print the utilities that take --json, as JSON
+ */
+#define UTIL_JSON_OUTPUT_L                      "json"
+#define UTIL_JSON_UTILITIES_L                   "json-utilities"
+
 /* createdb option list */
 #define CREATE_PAGES_S                          'p'
 #define CREATE_PAGES_L                          "pages"
@@ -2000,6 +2009,39 @@ extern "C"
 
   extern int utility_localtime (const time_t * ts, struct tm *result);
 
+/*
+ * JSON output of the admin utilities (hidden option --json, for tools such as CUBRID Manager)
+ *
+ * A utility writes one JSON object, on one line, with util_json_init () ... util_json_finish ().
+ * The root object starts with "format_version" and "utility". Every scalar value is written as a JSON
+ * string, numbers included, so that a reader with no 64-bit integer support (CMS's jsoncpp) keeps them exact.
+ * A group of values is an array of objects; a member is added with a key inside an object and with
+ * a NULL key inside an array.
+ */
+#define UTIL_JSON_FORMAT_VERSION        "1"
+#define UTIL_JSON_MAX_DEPTH             16
+
+  typedef struct util_json_writer UTIL_JSON_WRITER;
+  struct util_json_writer
+  {
+    FILE *fp;
+    int depth;
+    bool has_member[UTIL_JSON_MAX_DEPTH];
+    bool is_array[UTIL_JSON_MAX_DEPTH];
+    bool has_error;
+  };
+
+  extern void util_json_init (UTIL_JSON_WRITER * writer, FILE * fp, const char *utility_name);
+  extern int util_json_finish (UTIL_JSON_WRITER * writer);
+  extern void util_json_begin_object (UTIL_JSON_WRITER * writer, const char *key);
+  extern void util_json_end_object (UTIL_JSON_WRITER * writer);
+  extern void util_json_begin_array (UTIL_JSON_WRITER * writer, const char *key);
+  extern void util_json_end_array (UTIL_JSON_WRITER * writer);
+  extern void util_json_add_string (UTIL_JSON_WRITER * writer, const char *key, const char *value);
+  extern void util_json_add_int64 (UTIL_JSON_WRITER * writer, const char *key, INT64 value);
+  extern void util_json_add_uint64 (UTIL_JSON_WRITER * writer, const char *key, UINT64 value);
+  extern void util_json_add_double (UTIL_JSON_WRITER * writer, const char *key, double value, int precision);
+
 /* admin utility main functions */
   typedef struct
   {
@@ -2008,6 +2050,7 @@ extern "C"
     char *argv0;
     char **argv;
     bool valid_arg;
+    bool json_output;		/* --json: write the result as JSON (see ua_Json_output_utilities in util_admin.c) */
   } UTIL_FUNCTION_ARG;
   typedef int (*UTILITY_FUNCTION) (UTIL_FUNCTION_ARG *);
 
