@@ -24,7 +24,6 @@
 
 #include "config.h"
 
-#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/types.h>
@@ -207,7 +206,7 @@ static int boot_remove_all_volumes (THREAD_ENTRY * thread_p, const char *db_full
 				    const char *log_prefix, bool dirty_rem, bool force_delete);
 static char *boot_volume_info_log_path (char *log_path);
 static void boot_remove_useless_path_separator (const char *path, char *new_path);
-static void boot_ctrl_c_in_init_server (int ignore_signo);
+static void boot_cancel_init_server (int signo);
 
 #if defined(CUBRID_DEBUG)
 static void boot_check_db_at_num_shutdowns (bool force_nshutdowns);
@@ -1306,25 +1305,53 @@ boot_mount (THREAD_ENTRY * thread_p, VOLID volid, const char *vlabel, void *igno
   return NO_ERROR;
 }
 
-#if !defined(WINDOWS)
-static jmp_buf boot_Init_server_jmpbuf;
-#endif
-
-static bool boot_Init_server_is_canceled = false;
+/* the signal that asked to cancel the creation of the database, or 0 */
+static volatile sig_atomic_t boot_Init_server_cancel_signo = 0;
 
 /*
- * boot_ctrl_c_in_init_server () -
+ * boot_cancel_init_server () - signal handler of SIGINT and SIGTERM while the volumes and the logs are created
  *
  * return:
+ *   signo(in): signal number
+ *
+ * Note: It only leaves a mark. The creation stops where the mark is checked, because the signal can arrive in the middle
+ *       of a page write or a memory allocation.
  */
 static void
-boot_ctrl_c_in_init_server (int ignore_signo)
+boot_cancel_init_server (int signo)
 {
-#if !defined(WINDOWS)
-  _longjmp (boot_Init_server_jmpbuf, 1);
-#else
-  boot_Init_server_is_canceled = true;
-#endif
+  boot_Init_server_cancel_signo = signo;
+}
+
+/*
+ * boot_is_init_server_canceled () - has a signal asked to cancel the creation of the database?
+ *
+ * return: true if canceled
+ */
+bool
+boot_is_init_server_canceled (void)
+{
+  return boot_Init_server_cancel_signo != 0;
+}
+
+/*
+ * boot_restore_signal_handlers () - put back the handlers that boot_cancel_init_server replaced
+ *
+ * return:
+ *   sigint_handler(in): previous handler of SIGINT, or SIG_ERR if it was not replaced
+ *   sigterm_handler(in): previous handler of SIGTERM, or SIG_ERR if it was not replaced
+ */
+static void
+boot_restore_signal_handlers (void (*sigint_handler) (int sig_no), void (*sigterm_handler) (int sig_no))
+{
+  if (sigint_handler != SIG_ERR)
+    {
+      (void) os_set_signal_handler (SIGINT, sigint_handler);
+    }
+  if (sigterm_handler != SIG_ERR)
+    {
+      (void) os_set_signal_handler (SIGTERM, sigterm_handler);
+    }
 }
 
 /*
@@ -1391,16 +1418,16 @@ boot_ctrl_c_in_init_server (int ignore_signo)
  */
 int
 xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_DB_PATH_INFO * db_path_info,
-			 bool db_overwrite, const char *file_addmore_vols, volatile DKNPAGES db_npages,
-			 PGLENGTH db_desired_pagesize, volatile DKNPAGES log_npages, PGLENGTH db_desired_log_page_size,
+			 bool db_overwrite, const char *file_addmore_vols, DKNPAGES db_npages,
+			 PGLENGTH db_desired_pagesize, DKNPAGES log_npages, PGLENGTH db_desired_log_page_size,
 			 OID * rootclass_oid, HFID * rootclass_hfid, int client_lock_wait,
 			 TRAN_ISOLATION client_isolation)
 {
-  volatile int tran_index = NULL_TRAN_INDEX;
+  int tran_index = NULL_TRAN_INDEX;
   const char *log_prefix = NULL;
   DB_INFO *db = NULL;
   DB_INFO *dir = NULL;
-  volatile int dbtxt_vdes = NULL_VOLDES;
+  int dbtxt_vdes = NULL_VOLDES;
   char db_pathbuf[PATH_MAX];
   char vol_real_path[PATH_MAX];
   char log_pathbuf[PATH_MAX];
@@ -1412,7 +1439,8 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
   char format[BOOT_FORMAT_MAX_LENGTH];
 #endif
   int error_code;
-  void (*volatile old_ctrl_c_handler) (int sig_no) = SIG_ERR;
+  void (*old_sigint_handler) (int sig_no) = SIG_ERR;
+  void (*old_sigterm_handler) (int sig_no) = SIG_ERR;
   struct stat stat_buf;
   bool is_exist_volume;
   const char *db_path, *log_path, *lobfile_path;
@@ -1792,20 +1820,18 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
       goto exit_on_error;
     }
 
-  old_ctrl_c_handler = os_set_signal_handler (SIGINT, boot_ctrl_c_in_init_server);
+  boot_Init_server_cancel_signo = 0;
+  old_sigint_handler = os_set_signal_handler (SIGINT, boot_cancel_init_server);
+  old_sigterm_handler = os_set_signal_handler (SIGTERM, boot_cancel_init_server);
 
-#if !defined(WINDOWS)
-  boot_Init_server_is_canceled = (_setjmp (boot_Init_server_jmpbuf) != 0);
-#endif
-
-  if (!boot_Init_server_is_canceled)
+  if (!boot_is_init_server_canceled ())
     {
       tran_index =
 	boot_create_all_volumes (thread_p, client_credential, db_path_info->db_comments, db_npages, file_addmore_vols,
 				 log_pathbuf, (const char *) log_prefix, log_npages, client_lock_wait,
 				 client_isolation);
 
-      if (tran_index != NULL_TRAN_INDEX && !boot_Init_server_is_canceled)
+      if (tran_index != NULL_TRAN_INDEX)
 	{
 #if !defined(WINDOWS) || !defined(DONT_USE_MANDATORY_LOCK_IN_WINDOWS)
 	  dbtxt_vdes = fileio_mount (thread_p, dbtxt_label, dbtxt_label, LOG_DBTXT_VOLID, 2, true);
@@ -1881,10 +1907,10 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
 	}
     }
 
-  if (tran_index == NULL_TRAN_INDEX || boot_Init_server_is_canceled)
+  if (tran_index == NULL_TRAN_INDEX)
     {
       (void) boot_remove_all_volumes (thread_p, boot_Db_full_name, log_pathbuf, (const char *) log_prefix, true, true);
-      if (boot_Init_server_is_canceled)
+      if (boot_is_init_server_canceled ())
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
 	}
@@ -1925,19 +1951,22 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
 	   rel_build_type ());
 #endif /* !NDEBUG */
 
-  if (old_ctrl_c_handler != SIG_ERR)
+  boot_restore_signal_handlers (old_sigint_handler, old_sigterm_handler);
+  if (boot_is_init_server_canceled ())
     {
-      (void) os_set_signal_handler (SIGINT, old_ctrl_c_handler);
+      int signo = boot_Init_server_cancel_signo;
+
+      /* It arrived after the last check, when the database was already being registered. Handle it as one that arrives
+       * from now on. */
+      boot_Init_server_cancel_signo = 0;
+      raise (signo);
     }
 
   return tran_index;
 
 exit_on_error:
 
-  if (old_ctrl_c_handler != SIG_ERR)
-    {
-      (void) os_set_signal_handler (SIGINT, old_ctrl_c_handler);
-    }
+  boot_restore_signal_handlers (old_sigint_handler, old_sigterm_handler);
 
   /* Destroy everything */
   if (dir)
@@ -5195,7 +5224,7 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
 
   /* Create the active log and initialize the log and recovery manager */
   error_code = log_create (thread_p, boot_Db_full_name, log_path, log_prefix, log_npages);
-  if (error_code != NO_ERROR || boot_Init_server_is_canceled)
+  if (error_code != NO_ERROR || boot_is_init_server_canceled ())
     {
       goto error;
     }
@@ -5424,6 +5453,11 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
 
   error_code = tde_initialize (thread_p, &boot_Db_parm->tde_keyinfo_hfid);
   if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
+
+  if (boot_is_init_server_canceled ())
     {
       goto error;
     }

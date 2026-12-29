@@ -136,6 +136,8 @@ extern void boot_donot_shutdown_server_at_exit (void);
 extern void xboot_notify_unregister_client (THREAD_ENTRY * thread_p, int tran_index);
 #endif /* SERVER_MODE */
 
+extern bool boot_is_init_server_canceled (void);
+
 extern const char *boot_db_name (void);
 extern const char *boot_db_full_name (void);
 #if !defined(CS_MODE)

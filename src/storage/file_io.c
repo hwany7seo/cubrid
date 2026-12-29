@@ -90,6 +90,7 @@
 #endif /* WINDOWS */
 
 #if !defined (CS_MODE)
+#include "boot_sr.h"
 #include "double_write_buffer.hpp"
 #include "page_buffer.h"
 #include "log_manager.h"
@@ -1860,6 +1861,13 @@ fileio_initialize_pages (THREAD_ENTRY * thread_p, int vol_fd, FILEIO_PAGE * io_p
 	{
 	  if (logtb_get_check_interrupt (thread_p) && pgbuf_is_log_check_for_interrupts (thread_p))
 	    {
+	      return NULL;
+	    }
+
+	  /* a database that is being created can be canceled before it has a transaction to interrupt */
+	  if (boot_is_init_server_canceled ())
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
 	      return NULL;
 	    }
 	}
