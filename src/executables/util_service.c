@@ -485,6 +485,11 @@ print_message (FILE * output, int message_id, ...)
   fflush (output);
 }
 
+#if !defined(WINDOWS)
+/* true after this process got SIGINT while it waited for cub_admin */
+static volatile sig_atomic_t signal_Is_interrupted = 0;
+#endif
+
 /*
  * process_admin() - process admin utility
  *
@@ -629,6 +634,14 @@ main (int argc, char *argv[])
       util_log_write_command (argc, argv, util_name_pos);
       status = process_admin (argc, argv);
       util_log_write_result (status);
+#if !defined(WINDOWS)
+      if (signal_Is_interrupted)
+	{
+	  /* A shell stops its script on Ctrl+C only if the command itself was ended by SIGINT. */
+	  (void) os_set_signal_handler (SIGINT, SIG_DFL);
+	  (void) raise (SIGINT);
+	}
+#endif
 
       return status;
     }
@@ -909,6 +922,10 @@ proc_forward_signal (int sig)
   if (signal_Forward_pid > 0)
     {
       (void) kill ((pid_t) signal_Forward_pid, sig);
+    }
+  if (sig == SIGINT)
+    {
+      signal_Is_interrupted = 1;
     }
 
   errno = saved_errno;
