@@ -912,7 +912,8 @@ static volatile sig_atomic_t signal_Forward_pid = 0;
  *    return: void
  *    sig(in): signal number
  *
- * NOTE: This process does not end here. It waits for the child to stop and returns the exit status of the child.
+ * NOTE: This process does not end here. It waits for the child to stop. Then it returns the exit status of the child, or
+ *       after SIGINT, main () ends it by SIGINT.
  */
 static void
 proc_forward_signal (int sig)
