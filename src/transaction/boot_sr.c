@@ -5467,6 +5467,13 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
   (void) fileio_synchronize_all (thread_p);
 
   (void) logpb_checkpoint (thread_p);
+
+  /* the last check, right before the caller registers the database */
+  if (boot_is_init_server_canceled ())
+    {
+      goto error;
+    }
+
   boot_server_status (BOOT_SERVER_UP);
 
   return tran_index;

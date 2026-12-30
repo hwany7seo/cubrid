@@ -59,8 +59,8 @@ struct xasl_node_header;
 struct xasl_stmt_info;
 
 extern int xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_DB_PATH_INFO * db_path_info,
-				    bool db_overwrite, const char *file_addmore_vols, volatile DKNPAGES db_npages,
-				    PGLENGTH db_desired_pagesize, volatile DKNPAGES xlog_npages,
+				    bool db_overwrite, const char *file_addmore_vols, DKNPAGES db_npages,
+				    PGLENGTH db_desired_pagesize, DKNPAGES xlog_npages,
 				    PGLENGTH db_desired_log_page_size, OID * rootclass_oid, HFID * rootclass_hfid,
 				    int client_lock_wait, TRAN_ISOLATION client_isolation);
 extern const char *xboot_get_server_session_key (void);
